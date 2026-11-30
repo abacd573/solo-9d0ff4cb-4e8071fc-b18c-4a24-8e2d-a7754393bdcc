@@ -1,8 +1,12 @@
 """In-memory registry of per-interface views plus the background scheduler.
 
-Reception lives in :mod:`app.listener`. This module owns all mutable state and
-serializes access with one lock, so an HTTP reader never sees a half-applied
-datagram and the scheduler never races a receiver.
+Reception lives in :mod:`app.listener`. This module owns all mutable state.
+
+Locking is deliberately *per interface*: each view has its own lock, so a slow
+or stuck datagram on one network cannot block status or event queries for
+another network. The event log has its own lock and is only ever taken while
+an interface lock is already held (one consistent lock order: interface, then
+events); readers that only want events never wait for a view.
 """
 
 from __future__ import annotations
@@ -14,37 +18,77 @@ import time
 from . import config, resolver, wire
 
 
+class _Interface:
+    """One interface's view plus the lock that serializes it."""
+
+    __slots__ = (
+        "view",
+        "lock",
+        "packets",
+        "rejected",
+        "last_packet",
+        "last_state",
+        "snapshot",
+    )
+
+    def __init__(self, view: resolver.InterfaceView):
+        self.view = view
+        self.lock = threading.RLock()
+        self.packets = 0
+        self.rejected = 0
+        self.last_packet: float | None = None
+        self.last_state: str | None = None
+        # Last fully computed status payload. Used only when a reader cannot
+        # acquire the lock in time (a stalled resolver) so that a status query
+        # still answers instead of hanging.
+        self.snapshot: dict | None = None
+
+
 class Registry:
     def __init__(self, settings: config.Settings, clock=time.monotonic):
         self.settings = settings
         self.clock = clock
-        self._lock = threading.RLock()
-        self._views: dict[str, resolver.InterfaceView] = {
-            iface.id: resolver.InterfaceView(iface, clock) for iface in settings.interfaces
-        }
         self._ifaces = {iface.id: iface for iface in settings.interfaces}
+        self._slots: dict[str, _Interface] = {
+            iface.id: _Interface(resolver.InterfaceView(iface, clock))
+            for iface in settings.interfaces
+        }
         self._events: collections.deque[dict] = collections.deque(
             maxlen=settings.event_log_size
         )
+        self._events_lock = threading.Lock()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
-        self._packets: collections.Counter[str] = collections.Counter()
-        self._rejected: collections.Counter[str] = collections.Counter()
-        self._last_packet: dict[str, float] = {}
         self._started_at = clock()
-        self._last_state: dict[str, str] = {}
+        self._views_visible = list(self._slots)  # stable order for /v1 responses
+        # Upper bound on how long a status/records reader may wait for one
+        # interface's view lock. Kept short: a stuck resolver must not delay
+        # the HTTP answer for any interface.
+        self._read_lock_timeout = 0.25
 
     # --------------------------- reception ------------------------------
 
-    def ingest(self, iface_id: str, packet: bytes, source: tuple[str, int]) -> None:
-        """Parse and store one UDP payload received on ``iface_id``."""
+    def ingest(
+        self,
+        iface_id: str,
+        packet: bytes,
+        source: tuple[str, int],
+        received_at: float | None = None,
+    ) -> None:
+        """Parse and store one UDP payload received on ``iface_id``.
+
+        ``received_at`` is the monotonic instant the receiver got the datagram;
+        it — not the later processing time — starts each record's TTL and
+        decides whether a renewal closed the gap before the old expiry.
+        """
         iface = self._ifaces[iface_id]
-        now = self.clock()
-        with self._lock:
-            self._packets[iface_id] += 1
-            self._last_packet[iface_id] = now
+        slot = self._slots[iface_id]
+        now = self.clock() if received_at is None else float(received_at)
+        with slot.lock:
+            slot.packets += 1
+            slot.last_packet = max(slot.last_packet or now, now)
             if not iface.permits_source(source[0]):
-                self._rejected[iface_id] += 1
+                slot.rejected += 1
                 self._record(
                     iface_id, {"at": now, "event": "source-rejected", "source": source[0]}
                 )
@@ -52,59 +96,69 @@ class Registry:
         try:
             message = wire.parse(packet)
         except wire.DnsFormatError as exc:
-            with self._lock:
-                self._rejected[iface_id] += 1
+            with slot.lock:
+                slot.rejected += 1
                 self._record(
                     iface_id, {"at": now, "event": "malformed-datagram", "detail": str(exc)}
                 )
             return
         if not message.is_response:
-            with self._lock:
+            with slot.lock:
                 self._record(iface_id, {"at": now, "event": "ignored-query"})
             return
-        with self._lock:
-            view = self._views[iface_id]
-            changed = view.route(message, now)
-            view.tick(now)
-            self._drain(iface_id, view)
-            self._after_change(iface_id, view, changed)
+        with slot.lock:
+            # Store the records at their receipt time. ``route`` first advances
+            # the view to that instant, so an announcement received before an
+            # expiry renews without a lapse being logged, while one received
+            # after it yields withdrawal-then-recovery in the event log.
+            slot.view.route(message, now)
+            # Then advance to the current time so this datagram can trigger the
+            # transitions it makes due (takeover/recovery/expiry).
+            self._tick(slot, max(now, self.clock()))
 
     def ingest_oversize(self, iface_id: str, source: tuple[str, int]) -> None:
         """Count and log a datagram too large for ``max_datagram_bytes``."""
         now = self.clock()
-        with self._lock:
-            self._packets[iface_id] += 1
-            self._last_packet[iface_id] = now
-            self._rejected[iface_id] += 1
+        slot = self._slots[iface_id]
+        with slot.lock:
+            slot.packets += 1
+            slot.last_packet = now
+            slot.rejected += 1
             self._record(iface_id, {"at": now, "event": "oversize-datagram", "source": source[0]})
 
-    def _after_change(self, iface_id: str, view: resolver.InterfaceView, changed: bool) -> None:
-        if not changed:
+    def _tick(self, slot: _Interface, now: float) -> None:
+        """Advance one view and publish its lifecycle events. Caller holds the lock."""
+        slot.view.tick(now)
+        for event in slot.view.drain_events():
+            self._record(id_of(slot), event)
+        self._publish_state(slot, now)
+
+    def _publish_state(self, slot: _Interface, now: float) -> None:
+        # The state must be evaluated at the same instant as the tick; using
+        # the wall clock here would report a state the tick did not produce.
+        state = slot.view.state(now)
+        if slot.last_state == state:
             return
-        state = view.state()
-        if self._last_state.get(iface_id) == state:
-            return
-        self._last_state[iface_id] = state
+        slot.last_state = state
         self._record(
-            iface_id,
+            id_of(slot),
             {
-                "at": self.clock(),
+                "at": now,
                 "event": "state",
                 "state": state,
-                "endpoint": view.served.endpoint if view.served else None,
+                "endpoint": slot.view.served.endpoint if slot.view.served else None,
             },
         )
 
     # --------------------------- scheduler ------------------------------
 
     def start(self) -> None:
-        with self._lock:
-            if self._thread is not None:
-                return
-            self._thread = threading.Thread(
-                target=self._run, name="discovery-scheduler", daemon=True
-            )
-            self._thread.start()
+        if self._thread is not None:
+            return
+        self._thread = threading.Thread(
+            target=self._run, name="discovery-scheduler", daemon=True
+        )
+        self._thread.start()
 
     def stop(self) -> None:
         self._stop.set()
@@ -116,20 +170,24 @@ class Registry:
     def _run(self) -> None:
         """Re-evaluate expiries even when no datagram arrives.
 
-        Deadlines are delays computed from absolute times, so a slow lock does
-        not accumulate drift; if a whole interval was missed the next wake-up
-        happens immediately.
+        Each interface is advanced under its *own* lock and with a fresh clock
+        reading, so a stalled view never delays the others. Deadlines are
+        absolute times, so a slow pass does not accumulate drift.
         """
         interval = self.settings.scheduler_interval
         next_tick = self.clock()
         while not self._stop.is_set():
             next_tick += interval
-            with self._lock:
-                now = self.clock()
-                for iface_id, view in self._views.items():
-                    view.tick(now)
-                    self._drain(iface_id, view)
-                    self._after_change(iface_id, view, True)
+            for iface_id in self._views_visible:
+                slot = self._slots[iface_id]
+                if not slot.lock.acquire(blocking=False):
+                    # This interface's resolver is busy (or stuck); the next
+                    # pass will tick it. Never let it delay the other networks.
+                    continue
+                try:
+                    self._tick(slot, self.clock())
+                finally:
+                    slot.lock.release()
             delay = next_tick - self.clock()
             if delay > 0:
                 self._stop.wait(delay)
@@ -138,68 +196,122 @@ class Registry:
 
     # ----------------------------- events -------------------------------
 
-    def _drain(self, iface_id: str, view: resolver.InterfaceView) -> None:
-        for event in view.drain_events():
-            self._record(iface_id, event)
-
     def _record(self, iface_id: str, event: dict) -> None:
         stored = dict(event)
         stored["interface"] = iface_id
-        self._events.append(stored)
+        with self._events_lock:
+            self._events.append(stored)
 
     def events(self, limit: int = 50, iface_id: str | None = None) -> list[dict]:
-        with self._lock:
+        # No interface lock is taken: event queries keep answering even while
+        # one interface's resolver is busy or blocked.
+        with self._events_lock:
             items = (
-                self._events
+                list(self._events)
                 if iface_id is None
                 else [event for event in self._events if event.get("interface") == iface_id]
             )
             if limit <= 0:
                 return []
-            return list(items)[-limit:]
+            return items[-limit:]
 
     # ------------------------------ views -------------------------------
 
     def status(self, iface_id: str | None = None) -> dict:
-        with self._lock:
-            now = self.clock()
-            if iface_id is not None and iface_id not in self._views:
-                raise KeyError(iface_id)
-            selected = (
-                list(self._views.items())
-                if iface_id is None
-                else [(iface_id, self._views[iface_id])]
-            )
-            interfaces = []
-            for key, view in selected:
-                view.tick(now)
-                payload = view.view(now)
-                payload["traffic"] = {
-                    "packets": self._packets.get(key, 0),
-                    "rejected": self._rejected.get(key, 0),
-                    "last_packet_at": _iso(self._last_packet.get(key)),
-                }
-                interfaces.append(payload)
-            return {
-                "uptime_seconds": round(now - self._started_at, 3),
-                "interfaces": interfaces,
-                "connectable": {
-                    key: view.served.endpoint if view.served else None
-                    for key, view in self._views.items()
-                },
+        now = self.clock()
+        if iface_id is not None and iface_id not in self._slots:
+            raise KeyError(iface_id)
+        ids = self._views_visible if iface_id is None else [iface_id]
+        interfaces = []
+        connectable = {}
+        for key in ids:
+            payload = self._status_one(key)
+            interfaces.append(payload)
+            connectable[key] = payload["endpoint"]
+        return {
+            "uptime_seconds": round(now - self._started_at, 3),
+            "interfaces": interfaces,
+            "connectable": connectable,
+        }
+
+    def _status_one(self, iface_id: str) -> dict:
+        """Status for one interface without ever waiting on another one.
+
+        The view lock is only held for the duration of a tick, but a resolver
+        stalled on I/O would hold it for longer. A bounded wait then falls back
+        to the last completed snapshot instead of blocking the reader (and,
+        for /v1/interfaces, the other interfaces behind it).
+        """
+        slot = self._slots[iface_id]
+        acquired = slot.lock.acquire(timeout=self._read_lock_timeout)
+        if not acquired:
+            return self._stale_status(slot)
+        try:
+            read_at = self.clock()
+            self._tick(slot, read_at)
+            payload = slot.view.view(read_at)
+            payload["traffic"] = {
+                "packets": slot.packets,
+                "rejected": slot.rejected,
+                "last_packet_at": _iso(slot.last_packet),
             }
+            slot.snapshot = payload
+            return payload
+        finally:
+            slot.lock.release()
+
+    def _stale_status(self, slot: _Interface) -> dict:
+        if slot.snapshot is not None:
+            payload = dict(slot.snapshot)
+            payload["stale"] = True
+            return payload
+        # Nothing has ever been computed for this interface.
+        iface = slot.view.iface
+        return {
+            "id": iface.id,
+            "name": iface.name,
+            "service": iface.service,
+            "listen": {
+                "address": iface.bind_address,
+                "port": iface.bind_port,
+                "interface": iface.bind_interface,
+            },
+            "state": "unknown",
+            "connectable": False,
+            "ipv4": None,
+            "port": None,
+            "endpoint": None,
+            "remaining": None,
+            "hold_until": None,
+            "pending": [],
+            "traffic": {
+                "packets": slot.packets,
+                "rejected": slot.rejected,
+                "last_packet_at": _iso(slot.last_packet),
+            },
+            "stale": True,
+        }
 
     def interface_ids(self) -> list[str]:
         return [iface.id for iface in self.settings.interfaces]
 
     def records(self, iface_id: str) -> dict | None:
-        with self._lock:
-            view = self._views.get(iface_id)
-            if view is None:
-                return None
+        slot = self._slots.get(iface_id)
+        if slot is None:
+            return None
+        if not slot.lock.acquire(timeout=self._read_lock_timeout):
+            return {"id": iface_id, "stale": True, "records": None}
+        try:
             now = self.clock()
-            view.tick(now)
-            return view.records(now)
+            self._tick(slot, now)
+            return slot.view.records(now)
+        finally:
+            slot.lock.release()
+
+
+# The slot does not carry its own id, but the view does.
+def id_of(slot: _Interface) -> str:
+    return slot.view.iface.id
 
 
 def _iso(monotonic_value: float | None) -> str | None:

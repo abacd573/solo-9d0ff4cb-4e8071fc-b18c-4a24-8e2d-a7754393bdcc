@@ -81,6 +81,7 @@ class Receiver:
         while not self._stop.is_set() and sock is not None:
             try:
                 payload, source = sock.recvfrom(self.registry.settings.max_datagram_bytes + 1)
+                received_at = self.registry.clock()
             except socket.timeout:
                 continue
             except OSError as exc:
@@ -94,7 +95,12 @@ class Receiver:
                 self.recv_errors += 1
                 self.registry.ingest_oversize(self.iface.id, (source[0], source[1]))
                 continue
-            self.registry.ingest(self.iface.id, payload, (source[0], source[1]))
+            self.registry.ingest(
+                self.iface.id,
+                payload,
+                (source[0], source[1]),
+                received_at=received_at,
+            )
 
 
 def open_all(registry) -> list[Receiver]:

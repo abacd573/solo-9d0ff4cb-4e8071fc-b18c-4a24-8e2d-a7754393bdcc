@@ -303,12 +303,156 @@ def scenario_move(api: str, checker: Checker) -> None:
     )
 
 
+def scenario_expiry_recovery(api: str, checker: Checker) -> None:
+    print("\n[scenario] endpoint expires with no traffic, then the device returns")
+    wait_idle(api, "net_a")
+    wait_records_gone(api, "net_a")
+    before = len(get(api, "/v1/interfaces/net_a/events?limit=1000")["events"])
+    process = device(
+        [
+            "--source", "127.0.0.1", "--target", "127.0.0.1", "--port", "15353",
+            "--instance", "renew", "--address", "10.10.0.51",
+            "--phase", "0:ptr+srv+a:first", "--ttl", "3",
+            "--phase", "4:ptr+srv+a:recovered", "--ttl", "3", "--linger", "4",
+        ]
+    )
+    try:
+        ready = wait_for(api, "/v1/interfaces/net_a", lambda p: p["state"] == "ready", timeout=4)
+        checker.check(
+            "endpoint is ready before the expiry",
+            ready["state"] == "ready" and ready["endpoint"]["address"] == "10.10.0.51",
+            json.dumps(ready),
+        )
+        # Only queries observe the gap: no datagram arrives between the two
+        # announcement phases.
+        expired = wait_for(
+            api,
+            "/v1/interfaces/net_a",
+            lambda p: p["state"] == "expired" and p["endpoint"] is None,
+            timeout=4,
+        )
+        checker.check(
+            "the endpoint expires when its records lapse",
+            expired["state"] == "expired" and expired["endpoint"] is None,
+            json.dumps(expired),
+        )
+        events = get(api, "/v1/interfaces/net_a/events?limit=1000")["events"][before:]
+        kinds = [event.get("event") for event in events]
+        checker.check(
+            "the expiry is in the event log, not just the online record",
+            kinds.count("endpoint-withdrawn") == 1,
+            json.dumps(kinds),
+        )
+        recovered = wait_for(api, "/v1/interfaces/net_a", lambda p: p["state"] == "ready", timeout=6)
+        checker.check(
+            "the device is served again after re-announcing",
+            recovered["state"] == "ready" and recovered["endpoint"]["address"] == "10.10.0.51",
+            json.dumps(recovered),
+        )
+        events = get(api, "/v1/interfaces/net_a/events?limit=1000")["events"][before:]
+        kinds = [event.get("event") for event in events]
+        withdrawn_at = kinds.index("endpoint-withdrawn") if "endpoint-withdrawn" in kinds else -1
+        recovered_after = (
+            "endpoint-took-over" in kinds[withdrawn_at + 1 :] if withdrawn_at >= 0 else False
+        )
+        checker.check(
+            "withdrawal precedes recovery, each recorded once",
+            kinds.count("endpoint-withdrawn") == 1 and recovered_after,
+            json.dumps(kinds),
+        )
+        checker.check(
+            "the event filter is per interface",
+            all(event["interface"] == "net_a" for event in events),
+            json.dumps(events),
+        )
+    finally:
+        drain(process)
+
+
+def scenario_concurrent(api: str, checker: Checker) -> None:
+    print("\n[scenario] both networks announce at once; each API answers on its own")
+    import threading
+
+    wait_idle(api, "net_a")
+    wait_idle(api, "net_b")
+    wait_records_gone(api, "net_a")
+    wait_records_gone(api, "net_b")
+    a = device(
+        [
+            "--source", "127.0.0.1", "--target", "127.0.0.1", "--port", "15353",
+            "--instance", "concurrent-a", "--address", "10.10.0.61",
+            "--phase", "0:ptr+srv+a:mm", "--ttl", "8", "--linger", "1.5",
+        ]
+    )
+    b = device(
+        [
+            "--source", "127.0.0.1", "--target", "127.0.0.1", "--port", "15354",
+            "--instance", "concurrent-b", "--address", "10.20.0.61",
+            "--phase", "0:ptr+srv+a:mm", "--ttl", "8", "--linger", "1.5",
+        ]
+    )
+    results: dict[str, dict] = {}
+    errors: list[str] = []
+    started = threading.Event()
+
+    def poll(iface_id: str) -> None:
+        started.wait()
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            try:
+                results[iface_id] = iface(api, iface_id)
+                if results[iface_id]["state"] == "ready":
+                    return
+            except Exception as exc:  # noqa: BLE001 - recorded as a failure
+                errors.append(f"{iface_id}: {exc}")
+                return
+            time.sleep(0.05)
+
+    threads = [threading.Thread(target=poll, args=(i,)) for i in ("net_a", "net_b")]
+    for thread in threads:
+        thread.start()
+    started.set()
+    try:
+        for thread in threads:
+            thread.join(timeout=10)
+        drain(a)
+        drain(b)
+    finally:
+        for process in (a, b):
+            if process.poll() is None:
+                process.kill()
+    checker.check(
+        "concurrent per-interface queries do not block each other",
+        not errors and all(not thread.is_alive() for thread in threads),
+        json.dumps(errors),
+    )
+    checker.check(
+        "network A answers while B is being updated",
+        results.get("net_a", {}).get("endpoint", {}).get("address") == "10.10.0.61",
+        json.dumps(results.get("net_a")),
+    )
+    checker.check(
+        "network B answers while A is being updated",
+        results.get("net_b", {}).get("endpoint", {}).get("address") == "10.20.0.61",
+        json.dumps(results.get("net_b")),
+    )
+    events_a = get(api, "/v1/interfaces/net_a/events?limit=50")["events"]
+    events_b = get(api, "/v1/interfaces/net_b/events?limit=50")["events"]
+    checker.check(
+        "each network's event query returns only its own events",
+        events_a and events_b
+        and all(event["interface"] == "net_a" for event in events_a)
+        and all(event["interface"] == "net_b" for event in events_b),
+        f"{len(events_a)}/{len(events_b)}",
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--api", default="http://127.0.0.1:8678")
     parser.add_argument(
         "--only",
-        choices=["same-name", "staged", "move"],
+        choices=["same-name", "staged", "move", "expiry-recovery", "concurrent"],
         action="append",
         default=None,
         help="run only the named scenario(s)",
@@ -329,13 +473,18 @@ def main(argv: list[str] | None = None) -> int:
             time.sleep(0.2)
 
     checker = Checker()
-    wanted = set(args.only or ["same-name", "staged", "move"])
-    if "same-name" in wanted:
-        scenario_same_name(args.api, checker)
-    if "staged" in wanted:
-        scenario_staged(args.api, checker)
-    if "move" in wanted:
-        scenario_move(args.api, checker)
+    scenarios = {
+        "same-name": scenario_same_name,
+        "staged": scenario_staged,
+        "move": scenario_move,
+        "expiry-recovery": scenario_expiry_recovery,
+        "concurrent": scenario_concurrent,
+    }
+    order = ["same-name", "staged", "move", "expiry-recovery", "concurrent"]
+    wanted = set(args.only or order)
+    for name in order:
+        if name in wanted:
+            scenarios[name](args.api, checker)
     return checker.summary()
 
 

@@ -7,7 +7,7 @@ isolated network, correlates PTR / SRV / A records that may arrive
 independently, and exposes the result through a read-only HTTP API.
 
 - Pure Python standard library (3.10+); no third-party packages.
-- One process, one socket per interface, one lock over all state.
+- One process, one UDP socket per interface, one lock per interface.
 - Read-only: it never crafts or sends DNS queries/answers to the devices.
 
 ## What it guarantees
@@ -22,9 +22,11 @@ independently, and exposes the result through a read-only HTTP API.
    host:port) and A (host → IPv4) must be present and live *together* before a
    port is reported connectable. PTR-only, PTR+SRV and SRV+A-only states are
    reported as incomplete, with the missing record named.
-3. **Independent arrival.** Each record's TTL starts when it is first
-   observed. Repeated identical announcements only extend that expiry forward.
-   A different value for the same record name replaces it immediately.
+3. **Independent arrival.** Each record's TTL starts at the instant the
+   service *received* the announcement (tracked in the receiver, not at the
+   time the datagram happened to be processed). Repeated identical
+   announcements only extend that expiry forward. A different value for the
+   same record name replaces it immediately.
 4. **Safe SRV change.** When the SRV starts pointing at a new host while the
    new endpoint is incomplete, the old endpoint keeps being answered. The
    deadline is the earliest *original* expiry among the old endpoint's own
@@ -37,6 +39,18 @@ independently, and exposes the result through a read-only HTTP API.
    its SRV/A records are dropped, so a later expiry of the new records yields
    `expired` / no endpoint and never the old address, even if the old device
    keeps announcing. Only a restart clears the retirement list.
+6. **Withdrawal and recovery are always logged, in order, exactly once.** A
+   lapse is recorded when the state machine first advances past the served
+   records' deadline — whether the scheduler, a datagram, or a plain status
+   query got there first. A re-announcement received *before* that deadline
+   renews the endpoint with no dropout; a complete set that only appears after
+   it produces `endpoint-withdrawn` followed by `endpoint-took-over`, even if
+   no query or background tick happened in between.
+7. **Per-interface isolation extends to queries.** Locks, scheduler ticks and
+   event-log writes are per interface; a resolution stalled on one port never
+   delays status or event reads for another. A status read that cannot get a
+   busy interface's lock within a short timeout answers from that interface's
+   last snapshot, marked `"stale": true`.
 
 ## State names
 
@@ -60,7 +74,9 @@ independently, and exposes the result through a read-only HTTP API.
 | `GET /v1/events?limit=N`         | global event log                                     |
 
 Everything is a `GET`; other methods return `405`. Unknown interfaces and paths
-return `404`, bad query values `400`. Example:
+return `404`, bad query values `400`. A status/records read that times out on a
+busy interface's lock carries `"stale": true` and the last computed values.
+Example:
 
 ```console
 $ curl -s http://127.0.0.1:8678/v1/endpoints | jq .
@@ -118,6 +134,28 @@ $ python3 examples/check_live.py     # full acceptance run against the container
 $ docker compose down
 ```
 
+`examples/check_live.py` runs five scenarios: two networks sharing a name,
+staged PTR/SRV/A arrival, an SRV move with a withheld new A, an expiry with no
+traffic followed by the device's return, and both networks queried
+concurrently. `--only <name>` runs one of them.
+
+### What the event log looks like around an expiry
+
+```console
+$ curl -s 'http://127.0.0.1:8678/v1/interfaces/net_a/events?limit=20' | jq -c '.events[] | {event,state,endpoint}'
+{"event":"endpoint-took-over","state":null,"endpoint":{"instance":"renew._diag._tcp.local",...}}
+{"event":"state","state":"ready","endpoint":{...}}
+{"event":"endpoint-withdrawn","state":null,"endpoint":{"instance":"renew._diag._tcp.local",...}}
+{"event":"state","state":"expired","endpoint":null}
+{"event":"endpoint-took-over","state":null,"endpoint":{"instance":"renew._diag._tcp.local",...}}
+{"event":"state","state":"ready","endpoint":{...}}
+```
+
+The `endpoint-withdrawn` above exists even if the only thing that observed the
+expiry was the status query itself, and a renewal received before the deadline
+does not produce it at all. A complete recovery that only finishes after the
+deadline always shows the withdrawal first.
+
 The compose file uses `network_mode: host`. The two UDP sockets bind
 `127.0.0.1:15353` and `127.0.0.1:15354`, standing in for two NICs on an
 inspection machine; with Docker's default bridge those ports would be
@@ -132,7 +170,7 @@ addresses.
 app/wire.py        DNS codec (parse + build for the simulator)
 app/config.py      strict config loading
 app/resolver.py    per-interface record store and state machine
-app/registry.py    shared state, source filtering, scheduler, event log
+app/registry.py    per-interface state + locks, source filtering, scheduler, event log
 app/listener.py    one UDP receiver per interface
 app/api.py         read-only HTTP API
 app/__main__.py    process wiring and signals

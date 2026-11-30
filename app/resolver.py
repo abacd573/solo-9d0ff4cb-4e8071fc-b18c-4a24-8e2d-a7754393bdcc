@@ -3,8 +3,11 @@
 Behaviour implemented here (and exposed by the HTTP API):
 
 1. PTR, SRV and A records arrive independently, in any order, possibly in
-   separate DNS responses. Each record's TTL starts when it is first observed.
-   Repeating the same value only extends its expiry forward, never shortens it.
+   separate DNS responses. Each record's TTL starts at the instant the service
+   *received* the announcement (not when the datagram happened to be processed),
+   so a renewal received before the old expiry keeps the record continuously
+   live even if the worker is briefly delayed. Repeating the same value only
+   extends its expiry forward, never shortens it.
 2. An endpoint is complete when, on one interface, the PTR names an instance,
    the SRV for that instance gives a host and port, and the A for that host
    gives a usable IPv4 address. Records from two interfaces are never combined.
@@ -100,10 +103,18 @@ class InterfaceView:
     # ------------------------------ input --------------------------------
 
     def route(self, message: wire.Message, received_at: float | None = None) -> bool:
-        """Consume one parsed DNS response. Returns True if anything changed."""
+        """Consume one parsed DNS response. Returns True if it was ingested.
+
+        The state machine is advanced to the *receipt* instant before the new
+        records are stored. That ordering is what makes the event log honest:
+        an announcement received before an old expiry renews the endpoint with
+        no down/recovery record, while one received only after the expiry
+        first records the withdrawal and then the recovery.
+        """
         if not message.is_response or message.rcode != wire.RCODE_NOERROR:
             return False
         now = self._now(received_at)
+        self.tick(now)
         changed = False
         # Glue first: mDNS commonly puts SRV/A in the additional section while
         # the answer carries the PTR, and one packet should resolve in one pass.
@@ -118,11 +129,13 @@ class InterfaceView:
                 elif record.rtype == wire.TYPE_A:
                     changed |= self._observe_a(record, now)
         if changed and self.exhausted:
-            # The device is announcing again; leave "expired" and probe for a
-            # complete set. The dropped records from rule 4 prevent a stale
-            # re-announcement from resurrecting the retired endpoint.
+            # The device is announcing again but the set is not complete yet:
+            # leave "expired" and probe for a complete set. (If it does
+            # complete, the next tick records the recovery as a takeover; the
+            # lapse itself was already logged by the tick above when the
+            # announcement arrived after the old expiry.)
             self.exhausted = False
-        return changed
+        return True
 
     def _observe_ptr(self, record: wire.Record, now: float) -> bool:
         if record.name.rstrip(".").lower() != self.service:
@@ -269,7 +282,15 @@ class InterfaceView:
     # ---------------------------- decisions -----------------------------
 
     def tick(self, now: float | None = None) -> dict:
-        """Advance the state machine to ``now`` and return the current answer."""
+        """Advance the state machine to ``now`` and return the current answer.
+
+        Every caller (scheduler, datagram arrival, and the status/records
+        readers) goes through here, so a lapse is recorded exactly once even
+        when the scheduler is late or blocked. The deadline is compared against
+        ``now``, and the withdrawal event is queued in the same step that
+        clears ``served``, so a reader can never see ``expired`` before the
+        matching ``endpoint-withdrawn`` exists.
+        """
         now = self._now(now)
         current = self.resolve_instance(self.ptr_instance(now), now)
         previous = self.served
@@ -283,6 +304,7 @@ class InterfaceView:
                 # its scheduled expiries. It freezes as soon as the set stops
                 # resolving, so old-record refreshes cannot extend the window.
                 self.hold_until = current.first_expiry
+            self.exhausted = False
             return self.view(now)
 
         if previous is not None:
