@@ -1,0 +1,33 @@
+services:
+  discovery:
+    build:
+      context: .
+    image: diag-endpoint-discovery:1.0.0
+    container_name: diag-endpoint-discovery
+    command: ["--config", "/app/config/discovery.json"]
+    # Host networking is required for the demo to be faithful: the two UDP
+    # sockets bind loopback addresses (127.0.0.1:15353 and :15354) exactly as
+    # they would bind separate NICs on a real inspection machine. Docker's
+    # default bridge would publish those ports to a container IP instead, so
+    # the simulator could not address them per "network" and the source-address
+    # isolation would be lost. On a real machine, drop host mode and give the
+    # container one veth/interface per network.
+    network_mode: host
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+    healthcheck:
+      test:
+        - CMD
+        - python3
+        - -c
+        - import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8678/healthz', timeout=2).status == 200 else 1)
+      interval: 5s
+      timeout: 2s
+      start_period: 3s
+      retries: 5

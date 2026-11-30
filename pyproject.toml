@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "diag-endpoint-discovery"
+version = "1.0.0"
+description = "Interface-scoped DNS-SD discovery for diagnostic analysers with safe SRV failover"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.scripts]
+diag-discovery = "app.__main__:main"
+
+[tool.setuptools]
+packages = ["app"]

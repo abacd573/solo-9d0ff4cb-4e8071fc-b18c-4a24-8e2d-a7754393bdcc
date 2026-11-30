@@ -1,0 +1,33 @@
+{
+  "api": {
+    "host": "0.0.0.0",
+    "port": 8678
+  },
+  "scheduler_interval_seconds": 0.02,
+  "max_datagram_bytes": 2048,
+  "event_log_size": 512,
+  "interfaces": [
+    {
+      "id": "net_a",
+      "name": "Simulated network A (UDP 15353)",
+      "service": "_diag._tcp.local",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 15353,
+        "interface": null,
+        "allowed_sources": ["127.0.0.0/8"]
+      }
+    },
+    {
+      "id": "net_b",
+      "name": "Simulated network B (UDP 15354)",
+      "service": "_diag._tcp.local",
+      "listen": {
+        "address": "127.0.0.1",
+        "port": 15354,
+        "interface": null,
+        "allowed_sources": ["127.0.0.0/8"]
+      }
+    }
+  ]
+}
